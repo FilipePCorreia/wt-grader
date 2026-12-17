@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#BA0C2F">
+<title>WT Grader</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<style>
+  :root { --red:#BA0C2F; --ink:#1A1A1A; --grey:#6b6b6b; --light:#F2F2F2; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, Roboto, Arial, sans-serif; color:var(--ink); background:#fff; }
+  header { background:var(--red); color:#fff; padding:14px 16px; font-weight:700; font-size:18px; display:flex; justify-content:space-between; align-items:center; }
+  header small { font-weight:400; opacity:.85; font-size:13px; }
+  main { padding:14px 16px 90px; max-width:560px; margin:0 auto; }
+  button { font:inherit; border:0; border-radius:12px; cursor:pointer; }
+  .big { width:100%; background:var(--red); color:#fff; font-size:20px; font-weight:700; padding:18px; margin:6px 0; }
+  .sec { width:100%; background:var(--light); color:var(--ink); font-size:16px; padding:14px; margin:6px 0; }
+  .card { background:var(--light); border-radius:14px; padding:14px; margin:12px 0; }
+  .who { font-size:28px; font-weight:800; }
+  .meta { color:var(--grey); font-size:14px; margin-top:2px; }
+  .scores { display:grid; grid-template-columns:1fr; gap:8px; margin-top:12px; }
+  .score { display:flex; gap:12px; align-items:center; text-align:left; background:#fff; border:2px solid #ddd; padding:12px; font-size:15px; }
+  .score b { font-size:26px; width:30px; text-align:center; }
+  .score.chosen { border-color:var(--red); background:#fbe9ec; }
+  video { width:100%; border-radius:14px; background:#000; max-height:55vh; object-fit:cover; }
+  input, textarea { width:100%; font:inherit; font-size:16px; padding:12px; border:1px solid #bbb; border-radius:10px; }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  td, th { border-bottom:1px solid #e3e3e3; padding:8px 4px; text-align:left; }
+  .muted { color:var(--grey); font-size:13px; }
+  .row { display:flex; gap:8px; }
+  .row > * { flex:1; }
+  #toast { position:fixed; left:50%; bottom:24px; transform:translateX(-50%); background:var(--ink); color:#fff; padding:10px 16px; border-radius:10px; opacity:0; transition:opacity .25s; pointer-events:none; font-size:15px; }
+  #toast.show { opacity:.94; }
+  [hidden] { display:none !important; }
+  .del { background:none; color:var(--red); font-size:13px; padding:2px 6px; }
+</style>
+</head>
+<body>
+<header><span>WT Grader</span><small id="count"></small></header>
+<main>
+  <!-- setup -->
+  <section id="setup" hidden>
+    <p><b>Set up this phone.</b> Type the passphrase from your instructor files (<code>grader_key.txt</code>). It is stored only on this phone.</p>
+    <input id="pass" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX-XXXX-XXXX">
+    <button class="big" id="savepass">Save</button>
+  </section>
+
+  <!-- home -->
+  <section id="home" hidden>
+    <button class="big" id="scan">Scan walkthrough</button>
+    <div id="cam" hidden>
+      <video id="video" playsinline muted></video>
+      <button class="sec" id="stop">Cancel</button>
+    </div>
+    <details class="muted"><summary>Type or paste a code instead</summary>
+      <textarea id="manual" rows="3" placeholder="W1...."></textarea>
+      <button class="sec" id="usemanual">Use this code</button>
+    </details>
+
+    <div id="grade" class="card" hidden>
+      <div class="who" id="who"></div>
+      <div class="meta" id="meta"></div>
+      <div class="meta" id="already"></div>
+      <div class="scores" id="scores"></div>
+      <textarea id="note" rows="2" placeholder="Note (optional)" style="margin-top:10px"></textarea>
+      <div class="row"><button class="big" id="save">Save score</button></div>
+    </div>
+
+    <h3>Saved scores</h3>
+    <div class="row">
+      <button class="sec" id="export">Send CSV (email)</button>
+      <button class="sec" id="download">Download CSV</button>
+    </div>
+    <div id="list"></div>
+    <p class="muted" style="margin-top:24px">Scores are stored only on this phone. Send the CSV after each class as a backup.
+      <button class="del" id="forget">Change passphrase</button></p>
+  </section>
+</main>
+<div id="toast"></div>
+
+<script>
+const SALT = "fina4340-wt-v1", ITER = 200000;           // must match make_qr_tokens.py
+const KEYP = "wtg_pass", KEYS = "wtg_scores";
+const RUBRIC = { 4: "Explains why and handles the follow-up", 3: "One prompt or a small slip",
+                 2: "Needs several prompts", 1: "Can't explain the team's work", 0: "No work, no answer" };
+const $ = id => document.getElementById(id);
+let aesKey = null, current = null, chosen = null, stream = null, scanning = false;
+
+function toast(m) { const t = $("toast"); t.textContent = m; t.classList.add("show"); clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove("show"), 2600); }
+function scores() { try { return JSON.parse(localStorage.getItem(KEYS)) || {}; } catch (e) { return {}; } }
+function setScores(s) { localStorage.setItem(KEYS, JSON.stringify(s)); }
+function stamp() { const d = new Date(), z = n => String(n).padStart(2, "0");
+  return d.getFullYear() + "-" + z(d.getMonth() + 1) + "-" + z(d.getDate()) + " " + z(d.getHours()) + ":" + z(d.getMinutes()) + ":" + z(d.getSeconds()); }
+function nice(d) { return new Date(d + "T12:00:00").toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" }); }
+
+async function deriveKey(pass) {
+  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pass), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({ name: "PBKDF2", salt: new TextEncoder().encode(SALT), iterations: ITER, hash: "SHA-256" },
+                                 base, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+}
+function b64url(s) { s = s.replace(/-/g, "+").replace(/_/g, "/"); while (s.length % 4) s += "=";
+  return Uint8Array.from(atob(s), c => c.charCodeAt(0)); }
+async function decode(tok) {
+  tok = tok.trim();
+  if (!tok.startsWith("W1.")) throw new Error("Not a walkthrough code");
+  const raw = b64url(tok.slice(3)), iv = raw.slice(0, 12), ct = raw.slice(12);
+  let pt;
+  try { pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, aesKey, ct); }
+  catch (e) { throw new Error("Code not readable: wrong passphrase?"); }
+  const [date, slot, team, member, rerolls] = new TextDecoder().decode(pt).split("|");
+  return { date, slot: Number(slot), team, member: Number(member), rerolls: Number(rerolls) };
+}
+
+// ------------------------------------------------------------------ scanning (Android Chrome: BarcodeDetector)
+async function startScan() {
+  if (!("BarcodeDetector" in window)) { toast("This browser can't scan: use Chrome on Android, or paste the code"); return; }
+  const det = new BarcodeDetector({ formats: ["qr_code"] });
+  try { stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } }); }
+  catch (e) { toast("Camera not available: " + e.message); return; }
+  const v = $("video"); v.srcObject = stream; await v.play();
+  $("cam").hidden = false; $("scan").hidden = true; scanning = true;
+  while (scanning) {
+    try {
+      const codes = await det.detect(v);
+      const hit = codes.find(c => (c.rawValue || "").startsWith("W1."));
+      if (hit) { stopScan(); if (navigator.vibrate) navigator.vibrate(60); await show(hit.rawValue); return; }
+    } catch (e) { /* frame not ready */ }
+    await new Promise(r => setTimeout(r, 180));
+  }
+}
+function stopScan() {
+  scanning = false;
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; $("cam").hidden = true; $("scan").hidden = false;
+}
+
+// ------------------------------------------------------------------ grading
+async function show(tok) {
+  try { current = await decode(tok); } catch (e) { toast(e.message); return; }
+  chosen = null;
+  $("who").textContent = current.team + "-" + current.member;
+  $("meta").textContent = nice(current.date) + " · walkthrough " + current.slot + (current.rerolls ? " · after " + current.rerolls + " re-roll(s)" : "");
+  const old = scores()[current.date + "|" + current.slot];
+  $("already").textContent = old ? "Already scored: " + old.score + (old.member !== current.member ? " (for member " + old.member + ")" : "") + ". Saving replaces it." : "";
+  $("note").value = old && old.member === current.member ? (old.note || "") : "";
+  const box = $("scores"); box.innerHTML = "";
+  [4, 3, 2, 1, 0].forEach(v => {
+    const b = document.createElement("button");
+    b.className = "score"; b.innerHTML = "<b>" + v + "</b><span>" + RUBRIC[v] + "</span>";
+    b.onclick = () => { chosen = v; box.querySelectorAll(".score").forEach(x => x.classList.remove("chosen")); b.classList.add("chosen"); };
+    box.appendChild(b);
+  });
+  $("grade").hidden = false;
+  $("grade").scrollIntoView({ behavior: "smooth" });
+}
+function saveScore() {
+  if (!current) return;
+  if (chosen === null) { toast("Pick a score first"); return; }
+  const s = scores();
+  s[current.date + "|" + current.slot] = { ...current, score: chosen, note: $("note").value.trim(), scored_at: stamp() };
+  setScores(s);
+  $("grade").hidden = true; current = null;
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
+  toast("Saved"); renderList();
+}
+function renderList() {
+  const s = scores(), rows = Object.values(s).sort((a, b) => a.date === b.date ? a.slot - b.slot : (a.date < b.date ? 1 : -1));
+  $("count").textContent = rows.length ? rows.length + " scored" : "";
+  if (!rows.length) { $("list").innerHTML = "<p class='muted'>None yet.</p>"; return; }
+  let h = "<table><tr><th>Date</th><th>#</th><th>Who</th><th>Score</th><th></th></tr>";
+  rows.forEach(r => { h += "<tr><td>" + nice(r.date) + "</td><td>" + r.slot + "</td><td>" + r.team + "-" + r.member +
+    "</td><td><b>" + r.score + "</b></td><td><button class='del' data-k='" + r.date + "|" + r.slot + "'>delete</button></td></tr>"; });
+  $("list").innerHTML = h + "</table>";
+  $("list").querySelectorAll(".del").forEach(b => b.onclick = () => {
+    if (!confirm("Delete this score?")) return;
+    const s2 = scores(); delete s2[b.dataset.k]; setScores(s2); renderList();
+  });
+}
+function csvText() {
+  const head = ["date", "slot", "team", "member", "absent_rerolls", "score", "note", "scored_at"];
+  const rows = Object.values(scores()).sort((a, b) => a.date === b.date ? a.slot - b.slot : (a.date < b.date ? -1 : 1));
+  const q = v => /[",\n]/.test(String(v)) ? '"' + String(v).replace(/"/g, '""') + '"' : String(v);
+  return [head.join(","), ...rows.map(r => [r.date, r.slot, r.team, r.member, r.rerolls, r.score, r.note || "", r.scored_at].map(q).join(","))].join("\r\n") + "\r\n";
+}
+function fileName() { return "walkthrough_scores_" + stamp().slice(0, 10) + ".csv"; }
+async function exportCSV() {
+  const file = new File([csvText()], fileName(), { type: "text/csv" });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: "Walkthrough scores", text: "Walkthrough scores (CSV attached)" }); return; }
+    catch (e) { if (e.name === "AbortError") return; }
+  }
+  download(); toast("Sharing not available: downloaded instead");
+}
+function download() {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([csvText()], { type: "text/csv" })); a.download = fileName();
+  document.body.appendChild(a); a.click(); a.remove();
+}
+
+// ------------------------------------------------------------------ setup
+async function unlock(pass) { aesKey = await deriveKey(pass); $("setup").hidden = true; $("home").hidden = false; renderList(); }
+async function init() {
+  $("savepass").onclick = async () => {
+    const p = $("pass").value.trim().toUpperCase();
+    if (p.length < 8) { toast("Passphrase too short"); return; }
+    localStorage.setItem(KEYP, p); await unlock(p); toast("Ready");
+  };
+  $("scan").onclick = startScan; $("stop").onclick = stopScan;
+  $("usemanual").onclick = () => show($("manual").value);
+  $("save").onclick = saveScore;
+  $("export").onclick = exportCSV; $("download").onclick = download;
+  $("forget").onclick = () => { if (confirm("Change the passphrase? Saved scores are kept.")) { localStorage.removeItem(KEYP); location.reload(); } };
+  const p = localStorage.getItem(KEYP);
+  if (p) await unlock(p); else $("setup").hidden = false;
+  if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+}
+init();
+</script>
+</body>
+</html>
