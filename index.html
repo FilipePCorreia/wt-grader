@@ -176,12 +176,18 @@ async function decode(tok) {
   let pt;
   try { pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, aesKey, ct); }
   catch (e) { throw new Error("Code not readable: wrong passphrase?"); }
-  // 5 fields: FINA 4340 (no class); 6 fields: FINA 4000, with the class (4000-0815 or 4000-0955)
+  // 5 fields: FINA 4340 (no class); 6 fields: FINA 4000, class "4000" (both sections) or 4000-0815 / 4000-0955
   const f = new TextDecoder().decode(pt).split("|");
   if (f.length !== 5 && f.length !== 6) throw new Error("Unexpected code format");
   const [date, slot, team, member, rerolls, tokClass] = f;
+  // "4000": one FINA 4000 schedule for both sections; the picker says which section.
+  let tc = tokClass || LEGACY;
+  if (tc === "4000") {
+    const t = new Date(), m = t.getHours() * 60 + t.getMinutes();
+    tc = (cls || "").startsWith("4000-") ? cls : (m < 9 * 60 + 40 ? "4000-0815" : "4000-0955");
+  }
   return { date, slot: Number(slot), team, member: Number(member), rerolls: Number(rerolls),
-           tokenClass: tokClass || LEGACY, tagged: !!tokClass };
+           tokenClass: tc, tagged: !!tokClass };
 }
 
 // ------------------------------------------------------------------ scanning (Android Chrome: BarcodeDetector)

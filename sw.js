@@ -1,5 +1,5 @@
 // Offline cache for the grader (works in class without internet once installed).
-const CACHE = "wtg-v2";      // bump when index.html changes (v2: class picker, 2026-12-22)
+const CACHE = "wtg-v3";      // bump when index.html changes (v2: class picker; v3: one 4000 schedule, 2026-12-22)
 const FILES = ["./", "index.html", "manifest.webmanifest", "icon-192.png", "icon-512.png"];
 self.addEventListener("install", e => e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting())));
 self.addEventListener("activate", e => e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim())));
