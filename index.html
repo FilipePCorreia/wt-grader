@@ -36,6 +36,13 @@
   #toast.show { opacity:.94; }
   [hidden] { display:none !important; }
   .del { background:none; color:var(--red); font-size:13px; padding:2px 6px; }
+  .classes { display:grid; grid-template-columns:repeat(3, 1fr); gap:6px; margin:2px 0 8px; }
+  .cls { background:var(--light); color:var(--ink); font-size:14px; line-height:1.25; padding:10px 4px; border:2px solid transparent; }
+  .cls.on { background:var(--red); color:#fff; font-weight:700; }
+  .cls small { display:block; font-size:12px; opacity:.85; }
+  #clsnote { margin:0 0 8px; }
+  .warn { background:#fff4d6; border:2px solid #e0a800; border-radius:12px; padding:10px 12px; margin-top:10px; font-size:15px; }
+  .warn button { margin-top:8px; width:100%; background:#e0a800; color:#1A1A1A; font-weight:700; padding:12px; }
 </style>
 </head>
 <body>
@@ -50,6 +57,8 @@
 
   <!-- home -->
   <section id="home" hidden>
+    <div class="classes" id="classes"></div>
+    <div class="muted" id="clsnote"></div>
     <button class="big" id="scan">Scan walkthrough</button>
     <div id="cam" hidden>
       <video id="video" playsinline muted></video>
@@ -64,6 +73,7 @@
       <div class="who" id="who"></div>
       <div class="meta" id="meta"></div>
       <div class="meta" id="already"></div>
+      <div class="warn" id="mismatch" hidden></div>
       <div class="scores" id="scores"></div>
       <textarea id="note" rows="2" placeholder="Note (optional)" style="margin-top:10px"></textarea>
       <div class="row"><button class="big" id="save">Save score</button></div>
@@ -74,6 +84,7 @@
       <button class="sec" id="export">Send CSV (email)</button>
       <button class="sec" id="download">Download CSV</button>
     </div>
+    <label class="muted"><input type="checkbox" id="allcls" style="width:auto"> Export all classes in one file</label>
     <div id="list"></div>
     <p class="muted" style="margin-top:24px">Scores are stored only on this phone. Send the CSV after each class as a backup.
       <button class="del" id="forget">Change passphrase</button></p>
@@ -82,12 +93,21 @@
 <div id="toast"></div>
 
 <script>
-const SALT = "fina4340-wt-v1", ITER = 200000;           // must match make_qr_tokens.py
-const KEYP = "wtg_pass", KEYS = "wtg_scores";
+const SALT = "fina4340-wt-v1", ITER = 200000;           // must match make_qr_tokens.py (FINA 4340 and FINA 4000)
+const KEYP = "wtg_pass", KEYS = "wtg_scores", KEYC = "wtg_class";
+// The three classes graded with this app (all on Mondays and Wednesdays). Ids match the class field
+// of the FINA 4000 tokens; FINA 4340 tokens have no class field (5 fields) and mean 4340-1135.
+const CLASSES = [
+  { id: "4000-0815", course: "FINA 4000", time: "8:15",  start: "08:15", end: "09:30" },
+  { id: "4000-0955", course: "FINA 4000", time: "9:55",  start: "09:55", end: "11:10" },
+  { id: "4340-1135", course: "FINA 4340", time: "11:35", start: "11:35", end: "12:50" },
+];
+const LEGACY = "4340-1135";      // scores and tokens without a class (only FINA 4340 existed then)
+const MARGIN = 15;               // minutes before and after a class that still count as "in class"
 const RUBRIC = { 4: "Explains why and handles the follow-up", 3: "One prompt or a small slip",
                  2: "Needs several prompts", 1: "Can't explain the team's work", 0: "No work, no answer" };
 const $ = id => document.getElementById(id);
-let aesKey = null, current = null, chosen = null, stream = null, scanning = false;
+let aesKey = null, current = null, chosen = null, stream = null, scanning = false, cls = null;
 
 function toast(m) { const t = $("toast"); t.textContent = m; t.classList.add("show"); clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove("show"), 2600); }
 function scores() { try { return JSON.parse(localStorage.getItem(KEYS)) || {}; } catch (e) { return {}; } }
@@ -95,7 +115,53 @@ function setScores(s) { localStorage.setItem(KEYS, JSON.stringify(s)); }
 function stamp() { const d = new Date(), z = n => String(n).padStart(2, "0");
   return d.getFullYear() + "-" + z(d.getMonth() + 1) + "-" + z(d.getDate()) + " " + z(d.getHours()) + ":" + z(d.getMinutes()) + ":" + z(d.getSeconds()); }
 function nice(d) { return new Date(d + "T12:00:00").toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" }); }
+function clsById(id) { return CLASSES.find(c => c.id === id) || CLASSES.find(c => c.id === LEGACY); }
+function clsLabel(id) { const c = clsById(id); return c.course + " · " + c.time; }
+function clsShort(id) { const c = clsById(id); return c.course.slice(5) + " " + c.time; }
+function keyOf(r) { return (r.class || LEGACY) + "|" + r.date + "|" + r.slot; }
 
+// ------------------------------------------------------------------ class picker
+function mins(hm) { const [h, m] = hm.split(":").map(Number); return 60 * h + m; }
+function detectClass(now = new Date()) {       // class whose window (+/- MARGIN) contains the clock; nearest wins
+  const t = now.getHours() * 60 + now.getMinutes();
+  let best = null, bestDist = Infinity;
+  CLASSES.forEach(c => {
+    const a = mins(c.start), b = mins(c.end), dist = t < a ? a - t : t > b ? t - b : 0;
+    if (dist <= MARGIN && dist < bestDist) { best = c.id; bestDist = dist; }
+  });
+  return best;
+}
+function today() { return stamp().slice(0, 10); }
+function readChoice() { try { return JSON.parse(localStorage.getItem(KEYC)) || {}; } catch (e) { return {}; } }
+function setClass(id, manual) {
+  cls = id;
+  const c = readChoice();
+  c.id = id;
+  // a manual pick made during a class window sticks for that window (the clock won't undo it)
+  if (manual) { c.overrideDay = today(); c.overrideWindow = detectClass(); }
+  localStorage.setItem(KEYC, JSON.stringify(c));
+  renderClasses();
+}
+function autoClass() {                          // on open and when scanning
+  const d = detectClass(), c = readChoice();
+  const overridden = d && c.overrideDay === today() && c.overrideWindow === d;
+  if (d && !overridden) { cls = d; setClass(d, false); $("clsnote").textContent = "Picked from the clock. Tap another class to change."; }
+  else { cls = c.id && CLASSES.some(x => x.id === c.id) ? c.id : LEGACY; renderClasses();
+         $("clsnote").textContent = d ? "Your choice (kept for this class period)." : "Last class used. Tap to change."; }
+}
+function renderClasses() {
+  const box = $("classes"); box.innerHTML = "";
+  CLASSES.forEach(c => {
+    const b = document.createElement("button");
+    b.className = "cls" + (c.id === cls ? " on" : "");
+    b.innerHTML = c.course + "<small>" + c.time + "</small>";
+    b.onclick = () => { setClass(c.id, true); $("clsnote").textContent = "Your choice."; };
+    box.appendChild(b);
+  });
+  if (current) { refreshAlready(); showMismatch(false); }
+}
+
+// ------------------------------------------------------------------ tokens
 async function deriveKey(pass) {
   const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pass), "PBKDF2", false, ["deriveKey"]);
   return crypto.subtle.deriveKey({ name: "PBKDF2", salt: new TextEncoder().encode(SALT), iterations: ITER, hash: "SHA-256" },
@@ -110,12 +176,17 @@ async function decode(tok) {
   let pt;
   try { pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, aesKey, ct); }
   catch (e) { throw new Error("Code not readable: wrong passphrase?"); }
-  const [date, slot, team, member, rerolls] = new TextDecoder().decode(pt).split("|");
-  return { date, slot: Number(slot), team, member: Number(member), rerolls: Number(rerolls) };
+  // 5 fields: FINA 4340 (no class); 6 fields: FINA 4000, with the class (4000-0815 or 4000-0955)
+  const f = new TextDecoder().decode(pt).split("|");
+  if (f.length !== 5 && f.length !== 6) throw new Error("Unexpected code format");
+  const [date, slot, team, member, rerolls, tokClass] = f;
+  return { date, slot: Number(slot), team, member: Number(member), rerolls: Number(rerolls),
+           tokenClass: tokClass || LEGACY, tagged: !!tokClass };
 }
 
 // ------------------------------------------------------------------ scanning (Android Chrome: BarcodeDetector)
 async function startScan() {
+  autoClass();
   if (!("BarcodeDetector" in window)) { toast("This browser can't scan: use Chrome on Android, or paste the code"); return; }
   const det = new BarcodeDetector({ formats: ["qr_code"] });
   try { stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } }); }
@@ -138,14 +209,32 @@ function stopScan() {
 }
 
 // ------------------------------------------------------------------ grading
+function showMismatch(buzz) {
+  const w = $("mismatch");
+  if (!current || current.tokenClass === cls) { w.hidden = true; return; }
+  w.innerHTML = "<b>Wrong class?</b> This code is from <b>" + clsLabel(current.tokenClass) + "</b>" +
+    (current.tagged ? "" : " (codes without a class tag are FINA 4340)") +
+    ", but the app is set to <b>" + clsLabel(cls) + "</b>.";
+  const b = document.createElement("button");
+  b.textContent = "Switch to " + clsLabel(current.tokenClass);
+  b.onclick = () => { setClass(current.tokenClass, true); $("clsnote").textContent = "Switched to match the code."; };
+  w.appendChild(b);
+  w.hidden = false;
+  if (buzz && navigator.vibrate) navigator.vibrate([80, 60, 80]);
+}
+function refreshAlready() {
+  const old = scores()[cls + "|" + current.date + "|" + current.slot];
+  $("already").textContent = old ? "Already scored (" + clsLabel(cls) + "): " + old.score + (old.member !== current.member ? " (for member " + old.member + ")" : "") + ". Saving replaces it." : "";
+  return old;
+}
 async function show(tok) {
   try { current = await decode(tok); } catch (e) { toast(e.message); return; }
   chosen = null;
   $("who").textContent = current.team + "-" + current.member;
-  $("meta").textContent = nice(current.date) + " · walkthrough " + current.slot + (current.rerolls ? " · after " + current.rerolls + " re-roll(s)" : "");
-  const old = scores()[current.date + "|" + current.slot];
-  $("already").textContent = old ? "Already scored: " + old.score + (old.member !== current.member ? " (for member " + old.member + ")" : "") + ". Saving replaces it." : "";
+  $("meta").textContent = clsLabel(current.tokenClass) + " · " + nice(current.date) + " · walkthrough " + current.slot + (current.rerolls ? " · after " + current.rerolls + " re-roll(s)" : "");
+  const old = refreshAlready();
   $("note").value = old && old.member === current.member ? (old.note || "") : "";
+  showMismatch(true);
   const box = $("scores"); box.innerHTML = "";
   [4, 3, 2, 1, 0].forEach(v => {
     const b = document.createElement("button");
@@ -159,37 +248,48 @@ async function show(tok) {
 function saveScore() {
   if (!current) return;
   if (chosen === null) { toast("Pick a score first"); return; }
-  const s = scores();
-  s[current.date + "|" + current.slot] = { ...current, score: chosen, note: $("note").value.trim(), scored_at: stamp() };
+  if (current.tokenClass !== cls &&
+      !confirm("This code is from " + clsLabel(current.tokenClass) + ", but the app is set to " + clsLabel(cls) +
+               ".\n\nSave it under " + clsLabel(cls) + " anyway?")) return;
+  const s = scores(), { tokenClass, tagged, ...rec } = current;
+  s[cls + "|" + current.date + "|" + current.slot] = { class: cls, ...rec, score: chosen, note: $("note").value.trim(), scored_at: stamp() };
   setScores(s);
-  $("grade").hidden = true; current = null;
+  $("grade").hidden = true; $("mismatch").hidden = true; current = null;
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
-  toast("Saved"); renderList();
+  toast("Saved (" + clsLabel(cls) + ")"); renderList();
+}
+function clsOrder(id) { return CLASSES.findIndex(c => c.id === (id || LEGACY)); }
+function sortRows(rows, newestFirst) {
+  return rows.sort((a, b) => a.date !== b.date ? ((a.date < b.date) === newestFirst ? 1 : -1)
+    : clsOrder(a.class) !== clsOrder(b.class) ? clsOrder(a.class) - clsOrder(b.class) : a.slot - b.slot);
 }
 function renderList() {
-  const s = scores(), rows = Object.values(s).sort((a, b) => a.date === b.date ? a.slot - b.slot : (a.date < b.date ? 1 : -1));
+  const s = scores(), rows = sortRows(Object.values(s), true);
   $("count").textContent = rows.length ? rows.length + " scored" : "";
   if (!rows.length) { $("list").innerHTML = "<p class='muted'>None yet.</p>"; return; }
-  let h = "<table><tr><th>Date</th><th>#</th><th>Who</th><th>Score</th><th></th></tr>";
-  rows.forEach(r => { h += "<tr><td>" + nice(r.date) + "</td><td>" + r.slot + "</td><td>" + r.team + "-" + r.member +
-    "</td><td><b>" + r.score + "</b></td><td><button class='del' data-k='" + r.date + "|" + r.slot + "'>delete</button></td></tr>"; });
+  let h = "<table><tr><th>Class</th><th>Date</th><th>#</th><th>Who</th><th>Score</th><th></th></tr>";
+  rows.forEach(r => { h += "<tr><td>" + clsShort(r.class) + "</td><td>" + nice(r.date) + "</td><td>" + r.slot + "</td><td>" + r.team + "-" + r.member +
+    "</td><td><b>" + r.score + "</b></td><td><button class='del' data-k='" + keyOf(r) + "'>delete</button></td></tr>"; });
   $("list").innerHTML = h + "</table>";
   $("list").querySelectorAll(".del").forEach(b => b.onclick = () => {
     if (!confirm("Delete this score?")) return;
     const s2 = scores(); delete s2[b.dataset.k]; setScores(s2); renderList();
   });
 }
+function exportAll() { return $("allcls").checked; }
 function csvText() {
-  const head = ["date", "slot", "team", "member", "absent_rerolls", "score", "note", "scored_at"];
-  const rows = Object.values(scores()).sort((a, b) => a.date === b.date ? a.slot - b.slot : (a.date < b.date ? -1 : 1));
+  const head = ["class", "date", "slot", "team", "member", "absent_rerolls", "score", "note", "scored_at"];
+  const all = exportAll();
+  const rows = sortRows(Object.values(scores()).filter(r => all || (r.class || LEGACY) === cls), false);
   const q = v => /[",\n]/.test(String(v)) ? '"' + String(v).replace(/"/g, '""') + '"' : String(v);
-  return [head.join(","), ...rows.map(r => [r.date, r.slot, r.team, r.member, r.rerolls, r.score, r.note || "", r.scored_at].map(q).join(","))].join("\r\n") + "\r\n";
+  return [head.join(","), ...rows.map(r => [r.class || LEGACY, r.date, r.slot, r.team, r.member, r.rerolls, r.score, r.note || "", r.scored_at].map(q).join(","))].join("\r\n") + "\r\n";
 }
-function fileName() { return "walkthrough_scores_" + stamp().slice(0, 10) + ".csv"; }
+function fileName() { return "walkthrough_scores_" + (exportAll() ? "all" : cls) + "_" + stamp().slice(0, 10) + ".csv"; }
 async function exportCSV() {
   const file = new File([csvText()], fileName(), { type: "text/csv" });
+  const what = exportAll() ? "all classes" : clsLabel(cls);
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
-    try { await navigator.share({ files: [file], title: "Walkthrough scores", text: "Walkthrough scores (CSV attached)" }); return; }
+    try { await navigator.share({ files: [file], title: "Walkthrough scores (" + what + ")", text: "Walkthrough scores, " + what + " (CSV attached)" }); return; }
     catch (e) { if (e.name === "AbortError") return; }
   }
   download(); toast("Sharing not available: downloaded instead");
@@ -201,18 +301,31 @@ function download() {
 }
 
 // ------------------------------------------------------------------ setup
-async function unlock(pass) { aesKey = await deriveKey(pass); $("setup").hidden = true; $("home").hidden = false; renderList(); }
+function migrate() {     // scores saved before the class picker (key date|slot): FINA 4340 11:35
+  const s = scores(); let n = 0;
+  Object.keys(s).forEach(k => {
+    if (k.split("|").length === 2) {
+      const r = { class: LEGACY, ...s[k] }, k2 = keyOf(r);
+      if (!(k2 in s)) s[k2] = r;
+      delete s[k]; n++;
+    } else if (!s[k].class) { s[k].class = k.split("|")[0]; n++; }
+  });
+  if (n) setScores(s);
+}
+async function unlock(pass) { aesKey = await deriveKey(pass); $("setup").hidden = true; $("home").hidden = false; autoClass(); renderList(); }
 async function init() {
+  migrate();
   $("savepass").onclick = async () => {
     const p = $("pass").value.trim().toUpperCase();
     if (p.length < 8) { toast("Passphrase too short"); return; }
     localStorage.setItem(KEYP, p); await unlock(p); toast("Ready");
   };
   $("scan").onclick = startScan; $("stop").onclick = stopScan;
-  $("usemanual").onclick = () => show($("manual").value);
+  $("usemanual").onclick = () => { autoClass(); show($("manual").value); };
   $("save").onclick = saveScore;
   $("export").onclick = exportCSV; $("download").onclick = download;
   $("forget").onclick = () => { if (confirm("Change the passphrase? Saved scores are kept.")) { localStorage.removeItem(KEYP); location.reload(); } };
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && aesKey && !current) autoClass(); });
   const p = localStorage.getItem(KEYP);
   if (p) await unlock(p); else $("setup").hidden = false;
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
